@@ -4,7 +4,7 @@ A tiny macOS menu bar app that shows crosshair lines through the mouse pointer w
 
 - Double-tap Shift (left or right) to toggle the crosshair
 - Lines follow the pointer across multiple displays, Spaces and full-screen apps
-- Invert mode: each line is drawn in the opposite color of whatever is beneath it, so it stays visible on any background
+- Invert mode: each line is drawn in the opposite color of whatever is beneath it, so it stays visible on any background (needs **Screen Recording** permission)
 - Menu bar: invert mode / color presets / custom color, launch at login
 
 ## Requirements
@@ -22,6 +22,9 @@ A tiny macOS menu bar app that shows crosshair lines through the mouse pointer w
 On first launch, allow **CrossCursor** in
 System Settings → Privacy & Security → **Input Monitoring** (needed to detect the Shift double-tap).
 The menu shows whether the shortcut is active.
+
+Invert mode reads the screen under the lines, so it also needs **Screen Recording** permission
+(System Settings → Privacy & Security → Screen & System Audio Recording). Restart the app after allowing it.
 
 ## Tuning
 
