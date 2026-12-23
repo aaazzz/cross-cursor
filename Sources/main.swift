@@ -65,24 +65,15 @@ enum LineColor {
     }
 }
 
-// MARK: - Elastic effect settings
+// MARK: - Invert mode (persisted in UserDefaults)
 
-enum Elastic {
-    private static let key = "elasticEffect"
+/// 線の色を、その下にある画面の色の反対色にするモード
+enum InvertMode {
+    private static let key = "invertColor"
     static var isEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+        get { UserDefaults.standard.bool(forKey: key) }
         set { UserDefaults.standard.set(newValue, forKey: key) }
     }
-    /// 折れ具合が目標に追いつく時定数（秒）。大きいほどゆっくり戻る
-    static let followTime: CGFloat = 0.05
-    /// 加速度 (pt/s²) → 引っぱり量 (pt) の係数。大きいほど加速時によく折れる
-    static let accelerationGain: CGFloat = 0.003
-    /// 速度をなめらかにする時定数（秒）。加速度のノイズ対策
-    static let velocitySmoothing: CGFloat = 0.03
-    /// 線が引っぱられる最大量（pt）
-    static let maxStretch: CGFloat = 100
-    /// 傾きの効き具合（大きいほど傾きが小さい）。最大傾き = atan(maxStretch / leverLength)
-    static let leverLength: CGFloat = 1200
 }
 
 // MARK: - Overlay (1 window per screen)
@@ -107,61 +98,52 @@ final class OverlayWindow: NSWindow {
         let view = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
         view.wantsLayer = true
         for line in [hLine, vLine] {
-            line.actions = ["path": NSNull(), "strokeColor": NSNull(), "hidden": NSNull()]
+            line.actions = ["path": NSNull(), "strokeColor": NSNull(), "hidden": NSNull(), "compositingFilter": NSNull()]
             line.fillColor = nil
             line.lineWidth = Config.lineWidth
-            line.lineJoin = .round
             line.contentsScale = screen.backingScaleFactor
             view.layer?.addSublayer(line)
         }
         contentView = view
-        setLineColor(LineColor.current)
+        applyAppearance()
     }
 
-    func setLineColor(_ color: NSColor) {
-        hLine.strokeColor = color.cgColor
-        vLine.strokeColor = color.cgColor
+    /// 現在の色設定（通常色 / 反対色モード）を線に反映する
+    func applyAppearance() {
+        let invert = InvertMode.isEnabled
+        // 反対色モード: 白を「差の絶対値」で合成すると、下の色 c が 1 - c（反転色）になる
+        let color = invert ? NSColor.white : LineColor.current
+        let filter: Any? = invert ? CIFilter(name: "CIDifferenceBlendMode") : nil
+        for line in [hLine, vLine] {
+            line.strokeColor = color.cgColor
+            line.compositingFilter = filter
+        }
     }
 
-    /// `p` はポインタ位置、`lag` はバネで遅れて追従する点（どちらもグローバルな Cocoa 座標）
-    func update(pointer p: NSPoint, lag: NSPoint) {
-        let o = screenFrame.origin
-        let lp = NSPoint(x: p.x - o.x, y: p.y - o.y)
-        let ll = NSPoint(x: lag.x - o.x, y: lag.y - o.y)
+    /// `p` はポインタ位置（グローバルな Cocoa 座標）
+    func update(pointer p: NSPoint) {
+        let x = p.x - screenFrame.minX
+        let y = p.y - screenFrame.minY
         let size = screenFrame.size
+
+        let h = CGMutablePath()
+        h.move(to: CGPoint(x: 0, y: y))
+        h.addLine(to: CGPoint(x: size.width, y: y))
+        let v = CGMutablePath()
+        v.move(to: CGPoint(x: x, y: 0))
+        v.addLine(to: CGPoint(x: x, y: size.height))
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        hLine.path = Self.linePath(length: size.width, along: lp.x, at: lp.y, lagAt: ll.y, horizontal: true)
-        vLine.path = Self.linePath(length: size.height, along: lp.y, at: lp.x, lagAt: ll.x, horizontal: false)
+        hLine.path = h
+        vLine.path = v
         CATransaction.commit()
-    }
-
-    /// ポインタ `at` で折れ曲がる「く」の字の線。両端が遅れ (`lagAt - at`) の方向に引っぱられる
-    private static func linePath(length: CGFloat, along pos: CGFloat, at: CGFloat, lagAt: CGFloat,
-                                 horizontal: Bool) -> CGPath {
-        let slope = (lagAt - at) / Elastic.leverLength
-        func point(_ s: CGFloat) -> CGPoint {
-            let v = at + abs(s - pos) * slope
-            return horizontal ? CGPoint(x: s, y: v) : CGPoint(x: v, y: s)
-        }
-        let path = CGMutablePath()
-        path.move(to: point(0))
-        path.addLine(to: point(min(max(pos, 0), length)))
-        path.addLine(to: point(length))
-        return path
     }
 }
 
 final class Overlay: NSObject {
     private var windows: [OverlayWindow] = []
     private(set) var isVisible = false
-
-    private var displayLink: CADisplayLink?
-    private var lag = NSPoint.zero
-    private var lastPointer = NSPoint.zero
-    private var velocity = CGVector.zero
-    private var offset = CGVector.zero
 
     override init() {
         super.init()
@@ -172,102 +154,37 @@ final class Overlay: NSObject {
     }
 
     private func rebuild() {
-        displayLink?.invalidate()
-        displayLink = nil
         windows.forEach { $0.orderOut(nil) }
         windows = NSScreen.screens.map { OverlayWindow(screen: $0) }
-        if let view = windows.first?.contentView {
-            let link = view.displayLink(target: self, selector: #selector(tick(_:)))
-            link.isPaused = true
-            link.add(to: .main, forMode: .common)
-            displayLink = link
-        }
         if isVisible { show() }
     }
 
     func show() {
         isVisible = true
-        let p = NSEvent.mouseLocation
-        lag = p
-        lastPointer = p
-        velocity = .zero
-        offset = .zero
-        render(pointer: p)
+        render()
         windows.forEach { $0.orderFrontRegardless() }
     }
 
     func hide() {
         isVisible = false
-        displayLink?.isPaused = true
         windows.forEach { $0.orderOut(nil) }
     }
 
     func toggle() { isVisible ? hide() : show() }
 
-    func setLineColor(_ color: NSColor) {
-        windows.forEach { $0.setLineColor(color) }
+    func applyAppearance() {
+        windows.forEach { $0.applyAppearance() }
     }
 
-    /// マウスが動いたときに呼ばれる
+    /// マウスが動いたときに呼ばれる。線はポインタにそのまま追従する
     func updatePosition() {
         guard isVisible else { return }
-        if Elastic.isEnabled, let link = displayLink {
-            link.isPaused = false
-        } else {
-            let p = NSEvent.mouseLocation
-            lag = p
-            render(pointer: p)
-        }
+        render()
     }
 
-    private func render(pointer p: NSPoint) {
-        windows.forEach { $0.update(pointer: p, lag: lag) }
-    }
-
-    @objc private func tick(_ link: CADisplayLink) {
+    private func render() {
         let p = NSEvent.mouseLocation
-        let dt = min(max(link.targetTimestamp - link.timestamp, 1.0 / 240), 1.0 / 30)
-
-        let t = CGFloat(dt)
-
-        // 速度（なめらかにしてマウスイベントのばらつきを抑える）
-        let rawV = CGVector(dx: (p.x - lastPointer.x) / t, dy: (p.y - lastPointer.y) / t)
-        let av = 1 - exp(-t / Elastic.velocitySmoothing)
-        let newV = CGVector(dx: velocity.dx + (rawV.dx - velocity.dx) * av,
-                            dy: velocity.dy + (rawV.dy - velocity.dy) * av)
-
-        // 加速度に比例して、線の両端を加速と逆向きに引っぱる（慣性のイメージ）
-        let accel = CGVector(dx: (newV.dx - velocity.dx) / t, dy: (newV.dy - velocity.dy) / t)
-        velocity = newV
-        // 速くなる向きの加速だけを使う（減速は無視して、反対側には折らない）
-        let speed = hypot(newV.dx, newV.dy)
-        var target = CGVector.zero
-        if speed > 1 {
-            let dir = CGVector(dx: newV.dx / speed, dy: newV.dy / speed)
-            let speedingUp = accel.dx * dir.dx + accel.dy * dir.dy
-            if speedingUp > 0 {
-                let m = Elastic.maxStretch
-                target = CGVector(dx: min(max(-dir.dx * speedingUp * Elastic.accelerationGain, -m), m),
-                                  dy: min(max(-dir.dy * speedingUp * Elastic.accelerationGain, -m), m))
-            }
-        }
-
-        // 振動させず、指数的に目標の折れ具合へ寄せる
-        let ao = 1 - exp(-t / Elastic.followTime)
-        offset.dx += (target.dx - offset.dx) * ao
-        offset.dy += (target.dy - offset.dy) * ao
-        lag = NSPoint(x: p.x + offset.dx, y: p.y + offset.dy)
-
-        // 落ち着いたら止めて CPU を休ませる
-        if p == lastPointer && abs(offset.dx) < 0.05 && abs(offset.dy) < 0.05
-            && abs(velocity.dx) < 1 && abs(velocity.dy) < 1 {
-            offset = .zero
-            velocity = .zero
-            lag = p
-            link.isPaused = true
-        }
-        lastPointer = p
-        render(pointer: p)
+        windows.forEach { $0.update(pointer: p) }
     }
 }
 
@@ -377,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var loginItem: NSMenuItem!
     private var colorItems: [NSMenuItem] = []
     private var customColorItem: NSMenuItem!
-    private var elasticItem: NSMenuItem!
+    private var invertItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         overlay = Overlay()
@@ -413,6 +330,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let colorItem = menu.addItem(withTitle: "Color", action: nil, keyEquivalent: "")
         let colorMenu = NSMenu()
+        invertItem = colorMenu.addItem(withTitle: "Invert (Opposite of Screen)", action: #selector(selectInvertMode), keyEquivalent: "")
+        invertItem.image = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: nil)
+        invertItem.target = self
+        colorMenu.addItem(.separator())
         for (index, preset) in LineColor.presets.enumerated() {
             let item = colorMenu.addItem(withTitle: preset.name, action: #selector(selectPresetColor(_:)), keyEquivalent: "")
             item.tag = index
@@ -424,8 +345,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         customColorItem = colorMenu.addItem(withTitle: "Custom…", action: #selector(openColorPanel), keyEquivalent: "")
         customColorItem.target = self
         colorItem.submenu = colorMenu
-        elasticItem = menu.addItem(withTitle: "Elastic Effect", action: #selector(toggleElastic), keyEquivalent: "")
-        elasticItem.target = self
 
         menu.addItem(.separator())
         loginItem = menu.addItem(withTitle: "Launch at Login", action: #selector(toggleLoginItem), keyEquivalent: "")
@@ -441,14 +360,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleOverlay() { overlay.toggle() }
 
-    @objc private func toggleElastic() {
-        Elastic.isEnabled.toggle()
-        overlay.updatePosition()
-    }
-
     private func applyColor(_ color: NSColor) {
         LineColor.current = color
-        overlay.setLineColor(color)
+        InvertMode.isEnabled = false
+        overlay.applyAppearance()
+    }
+
+    @objc private func selectInvertMode() {
+        InvertMode.isEnabled = true
+        overlay.applyAppearance()
     }
 
     @objc private func selectPresetColor(_ sender: NSMenuItem) {
@@ -498,18 +418,20 @@ extension AppDelegate: NSMenuDelegate {
         statusLineItem.title = detector.isRunning
             ? "Shift ×2: Active"
             : "⚠️ Shift ×2: Needs Input Monitoring permission"
-        elasticItem.state = Elastic.isEnabled ? .on : .off
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
 
+        let invert = InvertMode.isEnabled
+        invertItem.state = invert ? .on : .off
         let current = LineColor.current
         var matched = false
         for item in colorItems {
-            let isSelected = LineColor.isSame(LineColor.presets[item.tag].color, current)
+            let isSelected = !invert && LineColor.isSame(LineColor.presets[item.tag].color, current)
             item.state = isSelected ? .on : .off
             matched = matched || isSelected
         }
-        customColorItem.state = matched ? .off : .on
-        customColorItem.image = matched ? nil : LineColor.swatch(current)
+        let isCustom = !invert && !matched
+        customColorItem.state = isCustom ? .on : .off
+        customColorItem.image = isCustom ? LineColor.swatch(current) : nil
     }
 }
 

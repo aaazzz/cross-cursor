@@ -4,8 +4,8 @@ A tiny macOS menu bar app that shows crosshair lines through the mouse pointer w
 
 - Double-tap Shift (left or right) to toggle the crosshair
 - Lines follow the pointer across multiple displays, Spaces and full-screen apps
-- Elastic effect: the lines bend slightly at the pointer when the cursor speeds up
-- Menu bar: color presets / custom color, elastic effect on/off, launch at login
+- Invert mode: each line is drawn in the opposite color of whatever is beneath it, so it stays visible on any background
+- Menu bar: invert mode / color presets / custom color, launch at login
 
 ## Requirements
 
@@ -28,4 +28,3 @@ The menu shows whether the shortcut is active.
 Constants at the top of `Sources/main.swift`:
 
 - `Config` — double-tap timing, line width
-- `Elastic` — bend strength (`accelerationGain`, `leverLength`, `maxStretch`) and return speed (`followTime`)
